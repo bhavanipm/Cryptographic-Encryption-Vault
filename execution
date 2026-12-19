@@ -1,0 +1,56 @@
+=== SELFTEST workspace: /tmp/vault_test_1reghsbj ===
+
+--- STEP 1: Encrypt directory ---
+[*] No key file found - creating a new vault key.
+[+] Key file created: /tmp/vault_test_1reghsbj/vault.key
+    Fingerprint: 0612156b639119ccec39eaa3115f170f14548bcce21f751b1a0ad3c20fe6691a
+    Back it up now:  python crypto_vault.py backup-key /tmp/vault_test_1reghsbj/vault.key <backup_path>
+[+] Encrypted random_5MB.bin  ->  30b663c13df665da3bc14ef2f3c3c209.enc  (5243003 bytes)
+[+] Encrypted readme.txt  ->  d413d5178ba060bf93a86c594a16fc03.enc  (12 bytes)
+[+] Encrypted zero_bytes.bin  ->  d5465fb03621ab4c95785f6fcab2c5cd.enc  (0 bytes)
+[+] Encrypted docs/report.md  ->  56ba56f6fc46875c2c4e038c29c1ac20.enc  (16000 bytes)
+[+] Encrypted docs/script.sh  ->  284567265eedcde5186546ba8658a744.enc  (18 bytes)
+[+] Encrypted docs/nested/deep/unicode_é漢.txt  ->  971942a2d4e2b9d925140d780e68d8e0.enc  (17 bytes)
+
+[+] Vault complete: 6 files, 5259050 bytes, manifest written.
+
+--- STEP 2: Backup key file ---
+[+] Key backup written to /tmp/vault_test_1reghsbj/vault.key.backup
+    SHA-256 fingerprint: 0612156b639119ccec39eaa3115f170f14548bcce21f751b1a0ad3c20fe6691a
+    NOTE: the backup is still protected by your passphrase. Store it offline,
+    on a different medium/location than the vault, and remember the passphrase.
+
+--- STEP 3: Confirm no plaintext on disk in vault ---
+[+] No plaintext found in vault files
+    Vault contents: ['284567265eedcde5186546ba8658a744.enc', '30b663c13df665da3bc14ef2f3c3c209.enc', '56ba56f6fc46875c2c4e038c29c1ac20.enc'] ... (names are random IDs)
+
+--- STEP 4: Decrypt using the BACKUP key (proves backup works) ---
+[+] Restored random_5MB.bin  (SHA-256 verified)
+[+] Restored readme.txt  (SHA-256 verified)
+[+] Restored zero_bytes.bin  (SHA-256 verified)
+[+] Restored docs/report.md  (SHA-256 verified)
+[+] Restored docs/script.sh  (SHA-256 verified)
+[+] Restored docs/nested/deep/unicode_é漢.txt  (SHA-256 verified)
+
+[+] Restore complete: 6/6 files verified.
+
+--- STEP 5: Byte-for-byte comparison original vs restored ---
+    MATCH  docs/nested/deep/unicode_é漢.txt  bb3d4cebaf84fe75...
+    MATCH  docs/report.md  75005b98c3bffa2c...
+    MATCH  docs/script.sh  299001868fb8c02f...
+    MATCH  random_5MB.bin  657399830c955b9b...
+    MATCH  readme.txt  bf1a7a8a6b888729...
+    MATCH  zero_bytes.bin  e3b0c44298fc1c14...
+[+] PASS: restoration is identical, no corruption.
+
+--- STEP 6: Tamper test (flip one bit in a ciphertext) ---
+[+] Restored random_5MB.bin  (SHA-256 verified)
+[+] Restored readme.txt  (SHA-256 verified)
+[+] Restored zero_bytes.bin  (SHA-256 verified)
+[+] Restored docs/report.md  (SHA-256 verified)
+[+] PASS: tampering detected -> Authentication failed: data tampered, truncated or wrong key.
+
+--- STEP 7: Wrong passphrase test ---
+[+] PASS: wrong passphrase rejected -> Wrong passphrase or corrupted key file.
+
+=== ALL TESTS PASSED ===
