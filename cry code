@@ -1,0 +1,384 @@
+import argparse
+import base64
+import getpass
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+
+MAGIC = b"VLT1"
+CHUNK = 1024 * 1024            # 1 MiB plaintext per chunk
+TAG = 16                       # GCM tag length
+KEYFILE_NAME = "vault.key"
+MANIFEST_NAME = "manifest.enc"
+SCRYPT = {"n": 2**15, "r": 8, "p": 1}   # ~32 MiB RAM; raise n for stronger KDF
+
+
+class VaultError(Exception):
+    pass
+
+
+def b64e(b: bytes) -> str:
+    return base64.b64encode(b).decode()
+
+
+def b64d(s: str) -> bytes:
+    return base64.b64decode(s.encode())
+
+
+def get_passphrase(confirm: bool = False, prompt: str = "Master passphrase: ") -> bytes:
+    env = os.environ.get("VAULT_PASSPHRASE")
+    if env:
+        return env.encode()
+    pw = getpass.getpass(prompt)
+    if len(pw) < 12:
+        raise VaultError("Passphrase must be at least 12 characters.")
+    if confirm and getpass.getpass("Confirm passphrase: ") != pw:
+        raise VaultError("Passphrases do not match.")
+    return pw.encode()
+
+
+def derive_kek(passphrase: bytes, salt: bytes, params: dict) -> bytes:
+    return Scrypt(salt=salt, length=32, n=params["n"], r=params["r"], p=params["p"]).derive(passphrase)
+
+
+def file_subkey(dek: bytes, salt: bytes) -> bytes:
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=b"vault-file-key-v1").derive(dek)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(CHUNK), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def secure_write(path: Path, data: bytes) -> None:
+    """Write with owner-only permissions (0600)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
+
+def create_keyfile(path: Path, passphrase: bytes) -> bytes:
+    """Generate a new DEK, wrap it with a passphrase-derived KEK, save key file."""
+    dek = secrets.token_bytes(32)
+    write_keyfile(path, dek, passphrase)
+    return dek
+
+
+def write_keyfile(path: Path, dek: bytes, passphrase: bytes) -> None:
+    salt = secrets.token_bytes(16)
+    nonce = secrets.token_bytes(12)
+    kek = derive_kek(passphrase, salt, SCRYPT)
+    wrapped = AESGCM(kek).encrypt(nonce, dek, b"vault-keyfile-v1")
+    doc = {
+        "version": 1,
+        "kdf": "scrypt",
+        "kdf_params": SCRYPT,
+        "salt": b64e(salt),
+        "nonce": b64e(nonce),
+        "wrapped_dek": b64e(wrapped),
+        "cipher": "AES-256-GCM",
+    }
+    secure_write(path, json.dumps(doc, indent=2).encode())
+
+
+def load_dek(path: Path, passphrase: bytes) -> bytes:
+    try:
+        doc = json.loads(path.read_text())
+        kek = derive_kek(passphrase, b64d(doc["salt"]), doc["kdf_params"])
+        return AESGCM(kek).decrypt(b64d(doc["nonce"]), b64d(doc["wrapped_dek"]), b"vault-keyfile-v1")
+    except InvalidTag:
+        raise VaultError("Wrong passphrase or corrupted key file.")
+    except (KeyError, ValueError, json.JSONDecodeError) as e:
+        raise VaultError(f"Malformed key file: {e}")
+
+
+def fingerprint(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def backup_key(keyfile: Path, dest: Path) -> None:
+    if not keyfile.exists():
+        raise VaultError(f"Key file not found: {keyfile}")
+    if dest.exists():
+        raise VaultError(f"Refusing to overwrite existing backup: {dest}")
+    shutil.copy2(keyfile, dest)
+    os.chmod(dest, stat.S_IRUSR | stat.S_IWUSR)
+    if fingerprint(keyfile) != fingerprint(dest):
+        raise VaultError("Backup verification failed (fingerprint mismatch).")
+    print(f"[+] Key backup written to {dest}")
+    print(f"    SHA-256 fingerprint: {fingerprint(dest)}")
+    print("    NOTE: the backup is still protected by your passphrase. Store it offline,")
+    print("    on a different medium/location than the vault, and remember the passphrase.")
+
+
+def change_passphrase(keyfile: Path) -> None:
+    old = get_passphrase(prompt="Current passphrase: ")
+    dek = load_dek(keyfile, old)
+    new = get_passphrase(confirm=True, prompt="New passphrase: ")
+    write_keyfile(keyfile, dek, new)
+    print("[+] Passphrase changed. Vault data did not need re-encryption.")
+    print("    Re-create any old key backups - they still use the OLD passphrase.")
+
+
+
+def _stream_encrypt(dek: bytes, fin, fout, aad: bytes) -> None:
+    salt = secrets.token_bytes(16)
+    aes = AESGCM(file_subkey(dek, salt))
+    fout.write(MAGIC + salt)
+    counter = 0
+    chunk = fin.read(CHUNK)
+    while True:
+        nxt = fin.read(CHUNK)
+        final = not nxt
+        nonce = counter.to_bytes(12, "big")
+        fout.write(aes.encrypt(nonce, chunk, aad + (b"\x01" if final else b"\x00")))
+        if final:
+            return
+        chunk, counter = nxt, counter + 1
+        if counter >= 2**32:
+            raise VaultError("File too large.")
+
+
+def _stream_decrypt(dek: bytes, fin, fout, aad: bytes) -> None:
+    header = fin.read(20)
+    if len(header) != 20 or header[:4] != MAGIC:
+        raise VaultError("Bad file header (not a vault file or corrupted).")
+    aes = AESGCM(file_subkey(dek, header[4:]))
+    counter = 0
+    block = fin.read(CHUNK + TAG)
+    while True:
+        nxt = fin.read(CHUNK + TAG)
+        final = not nxt
+        nonce = counter.to_bytes(12, "big")
+        try:
+            fout.write(aes.decrypt(nonce, block, aad + (b"\x01" if final else b"\x00")))
+        except InvalidTag:
+            raise VaultError("Authentication failed: data tampered, truncated or wrong key.")
+        if final:
+            return
+        block, counter = nxt, counter + 1
+
+
+def encrypt_bytes(dek: bytes, data: bytes, aad: bytes) -> bytes:
+    import io
+    out = io.BytesIO()
+    _stream_encrypt(dek, io.BytesIO(data), out, aad)
+    return out.getvalue()
+
+
+def decrypt_bytes(dek: bytes, blob: bytes, aad: bytes) -> bytes:
+    import io
+    out = io.BytesIO()
+    _stream_decrypt(dek, io.BytesIO(blob), out, aad)
+    return out.getvalue()
+
+
+
+def encrypt_directory(src: Path, vault: Path, keyfile: Path) -> None:
+    src = src.resolve()
+    if not src.is_dir():
+        raise VaultError(f"Source is not a directory: {src}")
+    vault.mkdir(parents=True, exist_ok=True)
+
+    if keyfile.exists():
+        dek = load_dek(keyfile, get_passphrase(prompt="Master passphrase: "))
+    else:
+        print("[*] No key file found - creating a new vault key.")
+        dek = create_keyfile(keyfile, get_passphrase(confirm=True))
+        print(f"[+] Key file created: {keyfile}")
+        print(f"    Fingerprint: {fingerprint(keyfile)}")
+        print("    Back it up now:  python crypto_vault.py backup-key", keyfile, "<backup_path>")
+
+    manifest = {"version": 1, "files": [], "empty_dirs": []}
+    count = total = 0
+
+    for root, dirs, files in os.walk(src, followlinks=False):
+        rootp = Path(root)
+        dirs.sort()
+        for d in list(dirs):
+            if (rootp / d).is_symlink():
+                print(f"[!] Skipping symlinked dir: {rootp / d}")
+                dirs.remove(d)
+        if not dirs and not files and rootp != src:
+            manifest["empty_dirs"].append(rootp.relative_to(src).as_posix())
+        for name in sorted(files):
+            p = rootp / name
+            if p.is_symlink() or not p.is_file():
+                print(f"[!] Skipping non-regular file: {p}")
+                continue
+            rel = p.relative_to(src).as_posix()
+            fid = secrets.token_hex(16)
+            out = vault / f"{fid}.enc"
+            digest = sha256_file(p)
+            tmp = out.with_suffix(".tmp")
+            with open(p, "rb") as fin, open(tmp, "wb") as fout:
+                _stream_encrypt(dek, fin, fout, fid.encode())   # AAD = file id
+            os.replace(tmp, out)                                # atomic
+            size = p.stat().st_size
+            manifest["files"].append(
+                {"id": fid, "path": rel, "size": size, "sha256": digest, "mode": stat.S_IMODE(p.stat().st_mode)}
+            )
+            count += 1
+            total += size
+            print(f"[+] Encrypted {rel}  ->  {out.name}  ({size} bytes)")
+
+    blob = encrypt_bytes(dek, json.dumps(manifest).encode(), b"manifest")
+    (vault / MANIFEST_NAME).write_bytes(blob)
+    print(f"\n[+] Vault complete: {count} files, {total} bytes, manifest written.")
+
+
+def decrypt_directory(vault: Path, out: Path, keyfile: Path) -> None:
+    if not keyfile.exists():
+        raise VaultError(f"Key file not found: {keyfile}")
+    dek = load_dek(keyfile, get_passphrase(prompt="Master passphrase: "))
+    mpath = vault / MANIFEST_NAME
+    if not mpath.exists():
+        raise VaultError("manifest.enc missing - not a vault directory.")
+    manifest = json.loads(decrypt_bytes(dek, mpath.read_bytes(), b"manifest"))
+
+    out.mkdir(parents=True, exist_ok=True)
+    out = out.resolve()
+    ok = 0
+    for d in manifest["empty_dirs"]:
+        _safe_target(out, d).mkdir(parents=True, exist_ok=True)
+
+    for entry in manifest["files"]:
+        target = _safe_target(out, entry["path"])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(vault / f"{entry['id']}.enc", "rb") as fin, open(target, "wb") as fout:
+            _stream_decrypt(dek, fin, fout, entry["id"].encode())
+        if sha256_file(target) != entry["sha256"]:
+            raise VaultError(f"Integrity check failed for {entry['path']}")
+        os.chmod(target, entry["mode"])
+        ok += 1
+        print(f"[+] Restored {entry['path']}  (SHA-256 verified)")
+    print(f"\n[+] Restore complete: {ok}/{len(manifest['files'])} files verified.")
+
+
+def _safe_target(base: Path, rel: str) -> Path:
+    """Block path traversal from a malicious manifest."""
+    t = (base / rel).resolve()
+    if base != t and base not in t.parents:
+        raise VaultError(f"Path traversal attempt blocked: {rel}")
+    return t
+
+
+
+def selftest() -> None:
+    os.environ.setdefault("VAULT_PASSPHRASE", "correct-horse-battery-staple-42")
+    work = Path(tempfile.mkdtemp(prefix="vault_test_"))
+    src, vault, restored = work / "source", work / "vault", work / "restored"
+    keyfile, backup = work / KEYFILE_NAME, work / "vault.key.backup"
+    print(f"=== SELFTEST workspace: {work} ===\n")
+
+    # Build a messy test tree
+    (src / "docs" / "nested" / "deep").mkdir(parents=True)
+    (src / "empty_dir").mkdir()
+    (src / "readme.txt").write_text("Hello vault\n")
+    (src / "docs" / "report.md").write_text("# Secret report\n" * 1000)
+    (src / "docs" / "nested" / "deep" / "unicode_é漢.txt").write_text("üñíçødé ✓")
+    (src / "zero_bytes.bin").write_bytes(b"")
+    (src / "random_5MB.bin").write_bytes(os.urandom(5 * 1024 * 1024 + 123))   # multi-chunk
+    (src / "docs" / "script.sh").write_text("#!/bin/sh\necho hi\n")
+    os.chmod(src / "docs" / "script.sh", 0o755)
+
+    print("--- STEP 1: Encrypt directory ---")
+    encrypt_directory(src, vault, keyfile)
+
+    print("\n--- STEP 2: Backup key file ---")
+    backup_key(keyfile, backup)
+
+    print("\n--- STEP 3: Confirm no plaintext on disk in vault ---")
+    leaked = [f for f in vault.iterdir() if b"Secret report" in f.read_bytes() or b"Hello vault" in f.read_bytes()]
+    print("[+] No plaintext found in vault files" if not leaked else f"[!] LEAK: {leaked}")
+    print("    Vault contents:", sorted(p.name for p in vault.iterdir())[:3], "... (names are random IDs)")
+
+    print("\n--- STEP 4: Decrypt using the BACKUP key (proves backup works) ---")
+    decrypt_directory(vault, restored, backup)
+
+    print("\n--- STEP 5: Byte-for-byte comparison original vs restored ---")
+    def tree_hash(base: Path):
+        return {p.relative_to(base).as_posix(): sha256_file(p) for p in sorted(base.rglob("*")) if p.is_file()}
+    a, b = tree_hash(src), tree_hash(restored)
+    for k in a:
+        print(f"    {'MATCH' if a[k] == b.get(k) else 'DIFF '}  {k}  {a[k][:16]}...")
+    assert a == b, "restored tree differs!"
+    assert (restored / "empty_dir").is_dir(), "empty dir lost"
+    assert os.access(restored / "docs" / "script.sh", os.X_OK), "mode lost"
+    print("[+] PASS: restoration is identical, no corruption.")
+
+    print("\n--- STEP 6: Tamper test (flip one bit in a ciphertext) ---")
+    victim = next(vault.glob("*.enc"))
+    if victim.name == MANIFEST_NAME:
+        victim = [v for v in vault.glob("*.enc") if v.name != MANIFEST_NAME][0]
+    data = bytearray(victim.read_bytes())
+    data[len(data) // 2] ^= 0x01
+    victim.write_bytes(bytes(data))
+    try:
+        decrypt_directory(vault, work / "restored_tampered", keyfile)
+        print("[!] FAIL: tampering not detected")
+        sys.exit(1)
+    except VaultError as e:
+        print(f"[+] PASS: tampering detected -> {e}")
+
+    print("\n--- STEP 7: Wrong passphrase test ---")
+    good = os.environ["VAULT_PASSPHRASE"]
+    os.environ["VAULT_PASSPHRASE"] = "this-is-the-wrong-passphrase"
+    try:
+        load_dek(keyfile, get_passphrase())
+        print("[!] FAIL")
+        sys.exit(1)
+    except VaultError as e:
+        print(f"[+] PASS: wrong passphrase rejected -> {e}")
+    os.environ["VAULT_PASSPHRASE"] = good
+
+    shutil.rmtree(work)
+    print("\n=== ALL TESTS PASSED ===")
+
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Directory encryption vault (AES-256-GCM)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    e = sub.add_parser("encrypt"); e.add_argument("source"); e.add_argument("vault"); e.add_argument("--keyfile")
+    d = sub.add_parser("decrypt"); d.add_argument("vault"); d.add_argument("output"); d.add_argument("--keyfile")
+    b = sub.add_parser("backup-key"); b.add_argument("keyfile"); b.add_argument("backup")
+    c = sub.add_parser("change-passphrase"); c.add_argument("keyfile")
+    sub.add_parser("selftest")
+
+    a = ap.parse_args()
+    try:
+        if a.cmd == "encrypt":
+            encrypt_directory(Path(a.source), Path(a.vault), Path(a.keyfile or Path(a.vault) / KEYFILE_NAME))
+        elif a.cmd == "decrypt":
+            decrypt_directory(Path(a.vault), Path(a.output), Path(a.keyfile or Path(a.vault) / KEYFILE_NAME))
+        elif a.cmd == "backup-key":
+            backup_key(Path(a.keyfile), Path(a.backup))
+        elif a.cmd == "change-passphrase":
+            change_passphrase(Path(a.keyfile))
+        elif a.cmd == "selftest":
+            selftest()
+    except VaultError as e:
+        print(f"[ERROR] {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
